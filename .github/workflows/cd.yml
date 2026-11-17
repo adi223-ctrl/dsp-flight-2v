@@ -1,0 +1,115 @@
+# CD — Continuous Delivery (Defense 2).
+# Runs when `develop` is merged into `main` (pull request develop -> main) and:
+#   1. runs the same lint + test gate as CI (a broken main must not be released)
+#   2. works out the next SEMANTIC version from the commit messages
+#        feat:      -> minor   (v1.1.0)
+#        fix:/chore -> patch   (v1.0.1)
+#        BREAKING CHANGE / feat! -> major (v2.0.0)
+#      (no tag yet -> v1.0.0)
+#   3. creates the tag and a GitHub Release whose notes are generated from
+#      the commit messages since the previous tag.
+#
+# In a real production environment this step would push images or deploy; the
+# project runs locally with docker compose, so an automated release is the
+# simplified CD step.
+name: CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Lint + tests before release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install flake8
+        run: pip install flake8==7.1.1 ruff==0.11.13
+      - name: Check Ruff rules
+        run: ruff check .
+      - name: Check formatting
+        run: ruff format --check .
+      - name: Run flake8
+        run: flake8 .
+      - name: Install test dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Run pytest
+        run: pytest -q
+
+  release:
+    name: Create GitHub Release
+    needs: [verify, integration]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0        # full history so tags and messages are available
+
+      - name: Compute next semantic version
+        id: version
+        run: |
+          set -eu
+          latest=$(git tag --list 'v*.*.*' --sort=-v:refname | head -n 1)
+          if [ -z "$latest" ]; then
+            next="v1.0.0"
+          else
+            major=$(echo "$latest" | sed 's/^v//' | cut -d. -f1)
+            minor=$(echo "$latest" | sed 's/^v//' | cut -d. -f2)
+            patch=$(echo "$latest" | sed 's/^v//' | cut -d. -f3)
+            range="$latest..HEAD"
+            log=$(git log "$range" --pretty=%B || true)
+            if echo "$log" | grep -qE 'BREAKING CHANGE|^[a-zA-Z]+!:' ; then
+              major=$((major + 1)); minor=0; patch=0
+            elif echo "$log" | grep -qE '^feat(\(.+\))?:' ; then
+              minor=$((minor + 1)); patch=0
+            else
+              patch=$((patch + 1))
+            fi
+            next="v${major}.${minor}.${patch}"
+          fi
+          echo "previous=${latest:-none}" >> "$GITHUB_OUTPUT"
+          echo "next=$next" >> "$GITHUB_OUTPUT"
+          echo "Releasing $next (previous: ${latest:-none})"
+
+      - name: Generate release notes from commit messages
+        run: |
+          set -eu
+          prev="${{ steps.version.outputs.previous }}"
+          if [ "$prev" = "none" ]; then
+            git log --pretty='- %s (%h)' > release_notes.md
+          else
+            git log "$prev..HEAD" --pretty='- %s (%h)' > release_notes.md
+          fi
+          {
+            echo "## What changed"
+            echo ""
+            cat release_notes.md
+            echo ""
+          } > release_body.md
+
+      - name: Create tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          tag="${{ steps.version.outputs.next }}"
+          if git rev-parse "$tag" >/dev/null 2>&1; then
+            echo "Tag $tag already exists — nothing to release."
+            exit 0
+          fi
+          # gh creates the tag on the merged commit and publishes the release
+          gh release create "$tag" \
+            --title "Flight Delay MLOps — $tag" \
+            --notes-file release_body.md \
+            --target "${{ github.sha }}"
+
+  integration:
+    uses: ./.github/workflows/lifecycle.yml

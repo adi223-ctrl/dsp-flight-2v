@@ -1,0 +1,29 @@
+name: Lifecycle integration
+on:
+  workflow_call:
+
+jobs:
+  lifecycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install isolated task and API environments
+        run: |
+          python -m venv .venv-integration
+          .venv-integration/bin/python -m pip install apache-airflow==3.0.3 -r airflow/requirements.txt --constraint https://raw.githubusercontent.com/apache/airflow/constraints-3.0.3/constraints-3.12.txt
+          .venv-integration/bin/python -m pip install -r requirements-integration.txt
+          python -m venv .venv-api
+          .venv-api/bin/python -m pip install -r model_service/requirements.txt
+          .venv-integration/bin/python -m pip check
+          .venv-api/bin/python -m pip check
+      - name: Exercise HTTP registry, API and unmodified lifecycle tasks
+        run: .venv-integration/bin/python scripts/verify_lifecycle.py --api-python .venv-api/bin/python
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lifecycle-results
+          path: integration-results/
